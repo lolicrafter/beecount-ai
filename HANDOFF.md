@@ -54,9 +54,23 @@
 
 ---
 
-## 4. 从源码重新编译 Android APK
+## 4. 重新编译 Android APK 与 iOS 无签名 IPA
 
-### 精确工具链要求（重要）
+### 方式一：GitHub Actions 云端一键双端构建（最推荐）
+
+仓库已内置 [`.github/workflows/build-custom.yml`](.github/workflows/build-custom.yml)（已移除依赖上游私有环境的旧工作流），无需在本地安装 Xcode 或 Flutter：
+
+1. 打开仓库的 **Actions → Build Custom Android & iOS (SideStore) → Run workflow**（或直接推送匹配 `v*-ai*` 的 Git 标签）。
+2. 按需填写 `release_tag`（如 `v1.0.0-ai-sql`）并勾选 `build_android` / `build_ios` / `upload_to_release`。
+3. 完成后，以下两个产物会自动挂载到对应的 GitHub Release：
+   - **Android（`arm64-v8a`）**：`beecount-ai-arm64-dev-release.apk`（包名 `com.tntlikely.beecount.dev`，构建前自动跑 `flutter test test/agent/`）。
+   - **iOS（SideStore / LiveContainer 无签名版）**：`beecount-ai-ios-unsigned-sidestore.ipa`。
+     - 在打包阶段自动移除临时产物里的 `PlugIns/` 小组件扩展和 `embedded.mobileprovision`（**不修改业务源码**），让免费 Apple ID 只占 1 个 App ID，可直接导入 SideStore 独立上桌面或放进 LiveContainer。
+     - iOS 侧载不支持 iCloud，跨端同步继续使用 WebDAV / S3 / Supabase 即可。
+
+### 方式二：本地从源码编译 Android APK
+
+#### 精确工具链要求（重要）
 - **Flutter `3.27.3`（Dart `3.6.1`）**：`pubspec.yaml` 中多个依赖锁定在此版本，使用更高版本 Flutter 会导致 `pub get` 依赖冲突。
   ```bash
   mkdir -p ~/.local

@@ -1,0 +1,174 @@
+name: Build Custom Android & iOS (SideStore)
+
+on:
+  push:
+    tags:
+      - 'v*-ai*'
+  workflow_dispatch:
+    inputs:
+      release_tag:
+        description: '目标 Release 标签（已存在则更新附件，不存在则新建）'
+        type: string
+        required: true
+        default: 'v1.0.0-ai-sql'
+      upload_to_release:
+        description: '构建成功后自动上传到 GitHub Release'
+        type: boolean
+        default: true
+      build_android:
+        description: '构建 Android arm64-v8a APK'
+        type: boolean
+        default: true
+      build_ios:
+        description: '构建 iOS 无签名 IPA (SideStore / LiveContainer)'
+        type: boolean
+        default: true
+
+concurrency:
+  group: beecount-ai-build-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+env:
+  FLUTTER_VERSION: '3.27.3'
+
+jobs:
+  build-android:
+    name: Build Android arm64 APK
+    if: github.event_name == 'push' || inputs.build_android == true
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Setup Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Run Agent unit tests
+        run: flutter test test/agent/ --reporter=compact
+
+      - name: Build arm64-v8a dev release APK
+        env:
+          BEECOUNT_APK_ABI: arm64-v8a
+        run: |
+          TAG_VER="${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}"
+          flutter build apk --release --flavor dev \
+            --dart-define=CI_VERSION="$TAG_VER" \
+            --dart-define=GIT_COMMIT="${{ github.sha }}"
+          cp build/app/outputs/flutter-apk/app-dev-release.apk beecount-ai-arm64-dev-release.apk
+          ls -lh beecount-ai-arm64-dev-release.apk
+
+      - name: Upload Android APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-apk
+          path: beecount-ai-arm64-dev-release.apk
+          if-no-files-found: error
+
+  build-ios-sidestore:
+    name: Build iOS Unsigned IPA (SideStore)
+    if: github.event_name == 'push' || inputs.build_ios == true
+    runs-on: macos-latest
+    timeout-minutes: 60
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode version
+        run: |
+          xcodebuild -version
+          xcodebuild -showsdks | grep -i ios || true
+
+      - name: Setup Flutter ${{ env.FLUTTER_VERSION }}
+        uses: subosito/flutter-action@v2
+        with:
+          flutter-version: ${{ env.FLUTTER_VERSION }}
+          cache: true
+
+      - name: Install dependencies
+        run: flutter pub get
+
+      - name: Build iOS release (no codesign)
+        run: |
+          TAG_VER="${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}"
+          flutter build ios --release --no-codesign \
+            --dart-define=APP_CHANNEL=ipa \
+            --dart-define=CI_VERSION="$TAG_VER" \
+            --dart-define=GIT_COMMIT="${{ github.sha }}"
+
+      - name: Package SideStore/LiveContainer unsigned IPA (strip PlugIns)
+        run: |
+          APP_PATH="build/ios/iphoneos/Runner.app"
+          test -d "$APP_PATH"
+          rm -rf build/ios/sidestore && mkdir -p build/ios/sidestore/Payload
+          cp -R "$APP_PATH" build/ios/sidestore/Payload/Runner.app
+          # 仅在打包产物中移除桌面小组件扩展与描述文件，不改动业务源码；
+          # 便于免费 Apple ID 通过 SideStore / LiveContainer 侧载且只占 1 个 App ID。
+          rm -rf build/ios/sidestore/Payload/Runner.app/PlugIns
+          rm -f build/ios/sidestore/Payload/Runner.app/embedded.mobileprovision
+          (cd build/ios/sidestore && zip -qry "$GITHUB_WORKSPACE/beecount-ai-ios-unsigned-sidestore.ipa" Payload)
+          ls -lh beecount-ai-ios-unsigned-sidestore.ipa
+          unzip -l beecount-ai-ios-unsigned-sidestore.ipa | grep -q "Payload/Runner.app/Runner"
+          if unzip -l beecount-ai-ios-unsigned-sidestore.ipa | grep -q "Payload/Runner.app/PlugIns/"; then
+            echo "::error::PlugIns directory was not stripped!" >&2
+            exit 1
+          fi
+
+      - name: Upload iOS IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-sidestore-ipa
+          path: beecount-ai-ios-unsigned-sidestore.ipa
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish to GitHub Release
+    needs: [build-android, build-ios-sidestore]
+    runs-on: ubuntu-latest
+    if: >-
+      always() &&
+      (github.event_name == 'push' || inputs.upload_to_release == true) &&
+      !contains(needs.*.result, 'failure') &&
+      !contains(needs.*.result, 'cancelled') &&
+      (needs.build-android.result == 'success' || needs.build-ios-sidestore.result == 'success')
+    steps:
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: List downloaded artifacts
+        run: ls -lh dist
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ github.event_name == 'push' && github.ref_name || inputs.release_tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          if gh release view "$TAG_NAME" --repo "$REPO" >/dev/null 2>&1; then
+            echo "Release $TAG_NAME exists, uploading/updating assets..."
+            gh release upload "$TAG_NAME" dist/* --clobber --repo "$REPO"
+          else
+            echo "Creating release $TAG_NAME..."
+            gh release create "$TAG_NAME" dist/* \
+              --repo "$REPO" \
+              --title "$TAG_NAME (Android APK & iOS SideStore IPA)" \
+              --notes "由 GitHub Actions 自动构建的双端定制版安装包（Android arm64-v8a APK + iOS SideStore/LiveContainer 无签名 IPA，已剔除 PlugIns 小组件扩展）。详见仓库 HANDOFF.md。"
+          fi
