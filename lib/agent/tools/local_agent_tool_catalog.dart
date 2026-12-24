@@ -64,7 +64,7 @@ final class LocalAgentToolCatalog {
         'type': 'string',
         'description': '使用上一页的 nextCursor 与相同查询条件继续。'
       },
-      'limit': {'type': 'integer', 'minimum': 1, 'maximum': 20}
+      'limit': {'type': 'integer', 'minimum': 1, 'maximum': 100}
     },
     'additionalProperties': false,
   };
@@ -184,8 +184,39 @@ final class LocalAgentToolCatalog {
     core.AgentNativeToolDefinition(
       name: 'query_transactions',
       description:
-          '查询当前账本在时间范围内的交易明细，只读，不会修改数据。start 包含、end 不包含；缺少时间范围时使用最近 30 天。每页最多返回 20 条，totalCount 是完整命中数，nextCursor 用于续页，queryRef 可供追问与临时排除。适合用户明确要求查看明细或最近几笔交易，不适合计算总额或趋势。每条结果含交易原币金额、账本本位币金额、分类、转出/转入账户、标签、时间、备注及统计/预算排除状态。',
+          '查询当前账本在时间范围内的交易明细，只读，不会修改数据。start 包含、end 不包含；缺少时间范围时使用最近 30 天。每页最多返回 100 条，totalCount 是完整命中数，nextCursor 用于续页，queryRef 可供追问与临时排除。若需要按金额排序、关键词筛选、备注标签聚合或跨周期深度分析，请优先使用 run_readonly_sql。',
       parameters: _rangeParameters,
+    ),
+    core.AgentNativeToolDefinition(
+      name: 'run_readonly_sql',
+      description:
+          '在当前账本执行只读 SQLite SELECT 或 WITH 查询，用于深度财务分析（多维度 GROUP BY、单笔 Top N 大额排行、按备注标签 LIKE/CASE 细分、历年同比、月度现金流与累计结余、筛选具体买了什么等）。'
+          '强烈推荐查询已按当前账本隔离、做好 JOIN 与本地日期格式化的临时视图 current_ledger_tx，其列为：'
+          'id(INTEGER)、type(expense|income|transfer)、amount(REAL 原币金额)、ledger_amount(REAL 本位币金额)、currency(TEXT)、'
+          'category_name(TEXT 分类名)、parent_category_name(TEXT 二级分类的父分类名，否则 NULL)、'
+          'account_name(TEXT 账户名)、to_account_name(TEXT 转入账户名)、note(TEXT 备注，可能含 [买菜]/[网贷]/[修车养车] 等细项标签)、'
+          'happened_at_local(TEXT YYYY-MM-DD HH:MM:SS)、happened_date(TEXT YYYY-MM-DD)、happened_month(TEXT YYYY-MM)、happened_year(TEXT YYYY)、'
+          'exclude_from_stats(INTEGER 0=计入统计 1=不计入统计)、exclude_from_budget(INTEGER 0/1)、tags(TEXT 逗号拼接标签)。'
+          '统计口径默认加 WHERE exclude_from_stats = 0；严禁任何写操作、DDL、PRAGMA 或多语句分号。'
+          '也可查询 ledgers/accounts/categories/tags/budgets 等元数据表。',
+      parameters: <String, Object?>{
+        'type': 'object',
+        'properties': {
+          'sql': {
+            'type': 'string',
+            'description': '单条只读 SQLite SELECT 或 WITH ... SELECT 语句。',
+            'minLength': 6,
+          },
+          'maxRows': {
+            'type': 'integer',
+            'description': '最多返回行数，默认 100，范围 1-200。',
+            'minimum': 1,
+            'maximum': 200,
+          },
+        },
+        'required': ['sql'],
+        'additionalProperties': false,
+      },
     ),
     core.AgentNativeToolDefinition(
       name: 'get_period_overview',

@@ -34,10 +34,10 @@ void main() {
     });
   });
 
-  test('query tool clips local results to twenty rows and keeps scope ledger',
+  test('query tool clips local results to one hundred rows and keeps scope ledger',
       () async {
     gateway.transactions = [
-      for (var index = 0; index < 25; index++)
+      for (var index = 0; index < 105; index++)
         AgentTransactionSummary(
           id: index,
           ledgerId: 1,
@@ -56,7 +56,7 @@ void main() {
     );
 
     final items = result['items']! as List<Object?>;
-    expect(items, hasLength(20));
+    expect(items, hasLength(100));
     expect(gateway.requestedLedgerIds, [1]);
   });
 
@@ -496,6 +496,22 @@ final class _FakeGateway implements LocalAgentToolGateway {
   }) async {
     forgetMemoryRequests.add((ledgerId: ledgerId, memoryId: memoryId));
     return false;
+  }
+
+  @override
+  Future<Map<String, Object?>> runReadonlySql({
+    required int ledgerId,
+    required String sql,
+    int maxRows = 100,
+  }) async {
+    requestedLedgerIds.add(ledgerId);
+    return {
+      'columns': const <String>[],
+      'rows': const <Map<String, Object?>>[],
+      'rowCount': 0,
+      'totalFetched': 0,
+      'truncated': false,
+    };
   }
 
   @override

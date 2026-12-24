@@ -82,7 +82,7 @@ void main() {
   test('native system prompt routes finance questions to narrow tools', () {
     expect(
       AgentPromptBuilder.nativeSystemPrompt,
-      contains('总收入、总支出、结余使用 get_period_overview'),
+      contains('总收入、总支出、结余可使用 get_period_overview'),
     );
     expect(
       AgentPromptBuilder.nativeSystemPrompt,
@@ -90,11 +90,15 @@ void main() {
     );
     expect(
       AgentPromptBuilder.nativeSystemPrompt,
+      contains('run_readonly_sql'),
+    );
+    expect(
+      AgentPromptBuilder.nativeSystemPrompt,
       contains('使用 get_category_breakdown'),
     );
     expect(
       AgentPromptBuilder.nativeSystemPrompt,
-      contains('query_transactions 仅用于用户明确要求查看明细'),
+      contains('current_ledger_tx'),
     );
     expect(
       AgentPromptBuilder.nativeSystemPrompt,

@@ -9,8 +9,8 @@ final class AgentExecutionSettings {
         maximumModelTurns = _normalize(maximumModelTurns ?? standardTurns);
 
   static const int minimumTurns = 2;
-  static const int standardTurns = 4;
-  static const int maximumTurns = 8;
+  static const int standardTurns = 8;
+  static const int maximumTurns = 16;
 
   final int maximumModelTurns;
   final bool automatic;
@@ -18,7 +18,7 @@ final class AgentExecutionSettings {
 
   /// Keeps the number of local actions bounded without exposing a second,
   /// harder-to-understand safety setting in the UI.
-  int get maximumToolCalls => maximumModelTurns + 2;
+  int get maximumToolCalls => maximumModelTurns + 6;
 
   ({int turns, int calls}) budgetFor(String text, {bool review = false}) {
     if (!automatic) return (turns: maximumModelTurns, calls: maximumToolCalls);
@@ -26,10 +26,11 @@ final class AgentExecutionSettings {
     // for other phrasings, and actual query progress can extend the allowance.
     final comprehensive = review ||
         RegExp(
-          r'复盘|復盤|月度小结|月度小結|月度分析|综合分析|綜合分析|monthly review|comprehensive|month.in.review',
+          r'分析|复盘|復盤|总结|總結|为什么|為什麼|月光|诊断|診斷|同比|环比|月度|年度|详细|詳細|具体|具體|'
+          r'monthly review|annual review|analysis|comprehensive|month.in.review',
           caseSensitive: false,
         ).hasMatch(text);
-    return comprehensive ? (turns: 6, calls: 8) : (turns: 4, calls: 6);
+    return comprehensive ? (turns: 12, calls: 18) : (turns: 8, calls: 12);
   }
 
   static int _normalize(int value) => value.clamp(minimumTurns, maximumTurns);

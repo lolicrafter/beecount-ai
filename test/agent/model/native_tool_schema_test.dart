@@ -103,7 +103,7 @@ void main() {
     );
     expect(
       definitions['query_transactions']!['description'],
-      contains('最多返回 20 条'),
+      contains('最多返回 100 条'),
     );
     expect(
       definitions['get_spending_trend']!['description'],

@@ -13,7 +13,7 @@ void main() {
       getPreferences: SharedPreferences.getInstance,
     );
 
-    expect((await store.read()).maximumModelTurns, 4);
+    expect((await store.read()).maximumModelTurns, 8);
 
     await store.setMaximumModelTurns(6);
 
@@ -29,6 +29,6 @@ void main() {
       getPreferences: SharedPreferences.getInstance,
     );
 
-    expect((await store.read()).maximumModelTurns, 8);
+    expect((await store.read()).maximumModelTurns, 16);
   });
 }

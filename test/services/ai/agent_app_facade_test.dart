@@ -1705,6 +1705,20 @@ final class _FakeGateway implements LocalAgentToolGateway {
       false;
 
   @override
+  Future<Map<String, Object?>> runReadonlySql({
+    required int ledgerId,
+    required String sql,
+    int maxRows = 100,
+  }) async =>
+      const {
+        'columns': <String>[],
+        'rows': <Map<String, Object?>>[],
+        'rowCount': 0,
+        'totalFetched': 0,
+        'truncated': false,
+      };
+
+  @override
   Future<AgentBudgetSummary> getBudgetStatus(int ledgerId,
           {DateTime? at}) async =>
       const AgentBudgetSummary(daysRemaining: 10, dailyAvailable: 20);

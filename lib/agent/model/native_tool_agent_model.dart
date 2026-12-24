@@ -177,6 +177,7 @@ final class NativeToolAgentModel
 
   static const _ledgerScopedTools = <String>{
     'query_transactions',
+    'run_readonly_sql',
     'get_period_overview',
     'get_spending_trend',
     'get_category_breakdown',

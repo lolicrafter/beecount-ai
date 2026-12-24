@@ -198,6 +198,7 @@ void main() {
         all.keys,
         containsAll(<String>[
           'query_transactions',
+          'run_readonly_sql',
           'get_period_overview',
           'get_spending_trend',
           'get_category_breakdown',
@@ -207,7 +208,7 @@ void main() {
           'save_explicit_memory',
           'forget_memory',
         ]));
-    expect(all.length, 9);
+    expect(all.length, 10);
     expect(all['save_explicit_memory'], AgentToolPermission.alwaysAllow);
   });
 }

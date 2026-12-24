@@ -15,6 +15,11 @@ final class AgentToolPermissionCatalog {
       mutatesLocalData: false,
     ),
     AgentToolPermissionDescriptor(
+      toolName: 'run_readonly_sql',
+      defaultPermission: AgentToolPermission.alwaysAllow,
+      mutatesLocalData: false,
+    ),
+    AgentToolPermissionDescriptor(
       toolName: 'get_period_overview',
       defaultPermission: AgentToolPermission.alwaysAllow,
       mutatesLocalData: false,

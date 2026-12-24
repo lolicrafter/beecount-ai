@@ -28,6 +28,7 @@ final class P0AgentPolicy implements AgentPolicy {
 
   static const readTools = {
     'query_transactions',
+    'run_readonly_sql',
     'get_period_overview',
     'get_spending_trend',
     'get_category_breakdown',

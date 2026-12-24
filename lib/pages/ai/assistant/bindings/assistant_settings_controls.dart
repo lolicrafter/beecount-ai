@@ -61,7 +61,7 @@ class _AssistantSettingsControlsState
         for (final item in [
           (2, l.agentExecutionDepthQuick),
           (AgentExecutionSettings.standardTurns, l.agentExecutionDepthStandard),
-          (6, l.agentExecutionDepthDeep),
+          (12, l.agentExecutionDepthDeep),
           (AgentExecutionSettings.maximumTurns, l.agentExecutionDepthCustom)
         ])
           BeeExecutionDepthOption(

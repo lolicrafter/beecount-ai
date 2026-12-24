@@ -328,6 +328,11 @@ abstract interface class LocalAgentToolGateway {
     required int ledgerId,
     required int memoryId,
   });
+  Future<Map<String, Object?>> runReadonlySql({
+    required int ledgerId,
+    required String sql,
+    int maxRows = 100,
+  });
 }
 
 /// Production local gateway. It uses the same [AiBookkeeper] path as the
@@ -644,6 +649,180 @@ final class BeeCountLocalAgentToolGateway implements LocalAgentToolGateway {
     required int memoryId,
   }) =>
       _memoryRepository.forget(memoryId, ledgerId: ledgerId);
+
+  @override
+  Future<Map<String, Object?>> runReadonlySql({
+    required int ledgerId,
+    required String sql,
+    int maxRows = 100,
+  }) async {
+    final cleanedSql = validateReadonlySql(sql);
+    final limit = maxRows.clamp(1, 200);
+
+    // CREATE TEMP VIEW 不支持绑定参数 ?；ledgerId 为 Dart int，直接插值无注入风险。
+    await _database.customStatement('DROP VIEW IF EXISTS temp.current_ledger_tx');
+    await _database.customStatement('''
+CREATE TEMP VIEW temp.current_ledger_tx AS
+SELECT
+  t.id AS id,
+  t.type AS type,
+  t.amount AS amount,
+  COALESCE(t.native_amount, t.amount) AS ledger_amount,
+  UPPER(COALESCE(NULLIF(TRIM(t.currency_code), ''), NULLIF(TRIM(a.currency), ''), l.currency, 'CNY')) AS currency,
+  c.name AS category_name,
+  pc.name AS parent_category_name,
+  a.name AS account_name,
+  ta.name AS to_account_name,
+  COALESCE(t.note, '') AS note,
+  CASE
+    WHEN typeof(t.happened_at) = 'integer' THEN datetime(t.happened_at, 'unixepoch', 'localtime')
+    ELSE datetime(t.happened_at, 'localtime')
+  END AS happened_at_local,
+  CASE
+    WHEN typeof(t.happened_at) = 'integer' THEN strftime('%Y-%m-%d', t.happened_at, 'unixepoch', 'localtime')
+    ELSE strftime('%Y-%m-%d', t.happened_at, 'localtime')
+  END AS happened_date,
+  CASE
+    WHEN typeof(t.happened_at) = 'integer' THEN strftime('%Y-%m', t.happened_at, 'unixepoch', 'localtime')
+    ELSE strftime('%Y-%m', t.happened_at, 'localtime')
+  END AS happened_month,
+  CASE
+    WHEN typeof(t.happened_at) = 'integer' THEN strftime('%Y', t.happened_at, 'unixepoch', 'localtime')
+    ELSE strftime('%Y', t.happened_at, 'localtime')
+  END AS happened_year,
+  CASE WHEN t.exclude_from_stats THEN 1 ELSE 0 END AS exclude_from_stats,
+  CASE WHEN t.exclude_from_budget THEN 1 ELSE 0 END AS exclude_from_budget,
+  COALESCE((
+    SELECT GROUP_CONCAT(tg.name, ',')
+    FROM transaction_tags tt
+    INNER JOIN tags tg ON tg.id = tt.tag_id
+    WHERE tt.transaction_id = t.id
+  ), '') AS tags
+FROM transactions t
+LEFT JOIN ledgers l ON l.id = t.ledger_id
+LEFT JOIN categories c ON c.id = t.category_id
+LEFT JOIN categories pc ON pc.id = c.parent_id
+LEFT JOIN accounts a ON a.id = t.account_id
+LEFT JOIN accounts ta ON ta.id = t.to_account_id
+WHERE t.ledger_id = $ledgerId
+''');
+
+    final queryRows = await _database.customSelect(cleanedSql).get();
+    final columns = queryRows.isEmpty
+        ? <String>[]
+        : queryRows.first.data.keys.toList(growable: false);
+    final limited = queryRows
+        .take(limit)
+        .map((row) => <String, Object?>{
+              for (final entry in row.data.entries)
+                entry.key: _jsonSafeSqlValue(entry.value),
+            })
+        .toList(growable: false);
+
+    return {
+      'columns': columns,
+      'rows': limited,
+      'rowCount': limited.length,
+      'totalFetched': queryRows.length,
+      'truncated': queryRows.length > limit,
+    };
+  }
+}
+
+/// 校验并清理 AI 发起的只读 SQLite 查询语句。
+///
+/// 仅允许单条 `SELECT` 或 `WITH ... SELECT` 语句，剥离字符串字面量与注释后
+/// 严禁分号多语句以及任何写操作 / DDL / 管理指令关键字。
+String validateReadonlySql(String rawSql) {
+  var cleaned = rawSql.trim();
+  while (cleaned.endsWith(';')) {
+    cleaned = cleaned.substring(0, cleaned.length - 1).trimRight();
+  }
+  if (cleaned.isEmpty) {
+    throw const FormatException('SQL 语句不能为空。');
+  }
+
+  final scrubbed = _scrubSqlCommentsAndStrings(cleaned);
+  if (scrubbed.contains(';')) {
+    throw const FormatException('仅允许执行单条 SELECT 查询语句，禁止包含分号多语句。');
+  }
+
+  final trimmedScrubbed = scrubbed.trimLeft();
+  if (!RegExp(r'^(SELECT|WITH)(?=[\s(]|$)', caseSensitive: false)
+      .hasMatch(trimmedScrubbed)) {
+    throw const FormatException('仅允许以 SELECT 或 WITH 开头的只读查询语句。');
+  }
+
+  const forbidden = r'\b('
+      r'INSERT|UPDATE|DELETE|DROP|ALTER|CREATE|REPLACE|TRUNCATE|'
+      r'ATTACH|DETACH|PRAGMA|VACUUM|REINDEX|SAVEPOINT|RELEASE|'
+      r'ROLLBACK|BEGIN|COMMIT'
+      r')\b';
+  final badMatch =
+      RegExp(forbidden, caseSensitive: false).firstMatch(trimmedScrubbed);
+  if (badMatch != null) {
+    throw FormatException('检测到非只读 SQL 关键字: ${badMatch.group(0)}');
+  }
+
+  return cleaned;
+}
+
+String _scrubSqlCommentsAndStrings(String sql) {
+  final out = StringBuffer();
+  var i = 0;
+  while (i < sql.length) {
+    final ch = sql[i];
+    final next = i + 1 < sql.length ? sql[i + 1] : '';
+    // 行注释 -- ... \n
+    if (ch == '-' && next == '-') {
+      i += 2;
+      while (i < sql.length && sql[i] != '\n') {
+        i++;
+      }
+      out.write(' ');
+      continue;
+    }
+    // 块注释 /* ... */
+    if (ch == '/' && next == '*') {
+      i += 2;
+      while (i + 1 < sql.length && !(sql[i] == '*' && sql[i + 1] == '/')) {
+        i++;
+      }
+      i += 2;
+      out.write(' ');
+      continue;
+    }
+    // 单引号字符串字面量 '...' (支持 '' 转义)
+    if (ch == "'") {
+      i++;
+      while (i < sql.length) {
+        if (sql[i] == "'") {
+          if (i + 1 < sql.length && sql[i + 1] == "'") {
+            i += 2;
+            continue;
+          }
+          i++;
+          break;
+        }
+        i++;
+      }
+      out.write("''");
+      continue;
+    }
+    out.write(ch);
+    i++;
+  }
+  return out.toString();
+}
+
+Object? _jsonSafeSqlValue(Object? value) {
+  if (value == null || value is num || value is String || value is bool) {
+    return value;
+  }
+  if (value is DateTime) {
+    return value.toIso8601String();
+  }
+  return value.toString();
 }
 
 String _ledgerCurrency(Ledger? ledger) {
@@ -749,7 +928,8 @@ final class LocalAgentTools {
   final AppLocalizations? l10n;
   AgentRecordToolResult? savedRecord;
 
-  static const _maximumRows = 20;
+  static const _maximumRows = 100;
+  static const _maximumSqlRows = 200;
   static const _maximumRecurringTransactions = 20;
 
   final AgentScope scope;
@@ -765,6 +945,10 @@ final class LocalAgentTools {
       'query_transactions': _CallbackTool(
         'query_transactions',
         (call) => evidence.execute(call, _queryTransactions),
+      ),
+      'run_readonly_sql': _CallbackTool(
+        'run_readonly_sql',
+        _runReadonlySql,
       ),
       'get_period_overview': _CallbackTool(
         'get_period_overview',
@@ -838,6 +1022,28 @@ final class LocalAgentTools {
         'query_transactions',
         resident: true,
         terms: const ['最近几笔', '明细', '交易记录', '账单', '哪几笔', 'details'],
+      ),
+      descriptor(
+        'run_readonly_sql',
+        resident: true,
+        terms: const [
+          '分析',
+          '复盘',
+          '为什么',
+          '月光',
+          '同比',
+          '环比',
+          '大额',
+          '排行',
+          '明细',
+          '具体',
+          '买了什么',
+          '统计',
+          'sql',
+          '查询',
+          '原因',
+          '结余',
+        ],
       ),
       descriptor(
         'get_period_overview',
@@ -914,6 +1120,47 @@ final class LocalAgentTools {
         singleUse: true,
       ),
     ]);
+  }
+
+  Future<Map<String, Object?>> _runReadonlySql(AgentToolCall call) async {
+    final sql = call.arguments['sql'];
+    if (sql is! String || sql.trim().isEmpty) {
+      return {
+        'error': 'invalid_sql',
+        'retryable': true,
+        'message': '请提供非空的 sql 参数（单条只读 SELECT 或 WITH 查询）。',
+      };
+    }
+    final ledgerId = scope.ledgerId;
+    if (ledgerId == null) {
+      return {
+        'error': 'missing_ledger',
+        'retryable': false,
+        'message': '当前会话未绑定账本，无法执行只读 SQL 查询。',
+      };
+    }
+    final maxRows = _boundedIntArgument(call, 'maxRows', fallback: 100)
+        .clamp(1, _maximumSqlRows);
+    try {
+      return await gateway.runReadonlySql(
+        ledgerId: ledgerId,
+        sql: sql,
+        maxRows: maxRows,
+      );
+    } on FormatException catch (e) {
+      return {
+        'error': 'sql_rejected',
+        'retryable': true,
+        'message': e.message,
+      };
+    } catch (e) {
+      return {
+        'error': 'sql_execution_failed',
+        'retryable': true,
+        'message':
+            'SQL 执行失败：$e。请检查视图 current_ledger_tx 的列名或 SQLite 语法后重试。',
+      };
+    }
   }
 
   Future<Map<String, Object?>> _queryTransactions(AgentToolCall call) async {
