@@ -23,6 +23,14 @@ on:
         description: '构建 iOS 无签名 IPA (SideStore / LiveContainer)'
         type: boolean
         default: true
+      ios_runner:
+        description: 'iOS 构建机（arm64 拥堵时选 macos-15-intel）'
+        type: choice
+        options:
+          - macos-15-intel
+          - macos-15
+          - macos-26
+        default: macos-15-intel
 
 concurrency:
   group: beecount-ai-build-${{ github.ref }}
@@ -83,7 +91,7 @@ jobs:
   build-ios-sidestore:
     name: Build iOS Unsigned IPA (SideStore)
     if: github.event_name == 'push' || inputs.build_ios == true
-    runs-on: macos-15
+    runs-on: ${{ inputs.ios_runner || 'macos-15-intel' }}
     timeout-minutes: 60
     steps:
       - name: Checkout repository
