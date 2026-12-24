@@ -1,3 +1,11 @@
+> **🚀 BeeCount AI 定制增强版（`lolicrafter/beecount-ai`）**
+> 本仓库基于 [TNT-Likely/BeeCount](https://github.com/TNT-Likely/BeeCount)（commit `6902131`）定制，遵循原始 BSL 1.0 [LICENSE](LICENSE) 与版权声明。主要增强：
+> 1. 新增只读 SQLite 查询工具 `run_readonly_sql`（当前账本隔离视图 `current_ledger_tx`，拦截一切写/DDL/多语句）；
+> 2. 放宽模型执行深度至 `8~16` 轮、`query_transactions` 单页上限至 `100` 条；
+> 3. 升级深度财务分析 System Prompt，主动拆解现金流、金额分层与峰值明细。
+>
+> 📖 **换机重装、数据恢复、Flutter 3.27.3 源码重编 APK 与避坑指南请见：[HANDOFF.md](HANDOFF.md)**。
+
 <div align="center">
 
 <h1>蜜蜂记账（BeeCount）</h1>
