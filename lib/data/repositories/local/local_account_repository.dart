@@ -1,0 +1,1161 @@
+import 'package:drift/drift.dart' as d;
+import 'package:uuid/uuid.dart';
+
+import '../../db.dart';
+import '../../../services/system/logger_service.dart';
+import '../../../utils/account_type_utils.dart';
+import '../../../utils/credit_card_statement.dart';
+import '../../../utils/app_localizations_resolver.dart';
+import '../account_repository.dart';
+import '../exceptions.dart';
+
+/// 本地账户Repository实现
+/// 基于 Drift 数据库实现
+class LocalAccountRepository implements AccountRepository {
+  static const _uuid = Uuid();
+  final BeeDatabase db;
+
+  LocalAccountRepository(this.db);
+
+  @override
+  Stream<List<Account>> watchAccountsForLedger(int ledgerId) {
+    return (db.select(db.accounts)
+          ..where((a) => a.ledgerId.equals(ledgerId)))
+        .watch();
+  }
+
+  @override
+  Stream<List<Account>> watchAllAccounts() {
+    return (db.select(db.accounts)
+          ..orderBy([
+            (a) => d.OrderingTerm(expression: a.type),
+            (a) => d.OrderingTerm(expression: a.sortOrder),
+          ]))
+        .watch();
+  }
+
+  @override
+  Future<List<Account>> getAllAccounts() async {
+    return await (db.select(db.accounts)
+          ..orderBy([
+            (a) => d.OrderingTerm(expression: a.type),
+            (a) => d.OrderingTerm(expression: a.sortOrder),
+          ]))
+        .get();
+  }
+
+  @override
+  Future<Account?> getAccount(int accountId) async {
+    return await (db.select(db.accounts)
+          ..where((a) => a.id.equals(accountId)))
+        .getSingleOrNull();
+  }
+
+  @override
+  Future<List<Account>> getAvailableAccountsForLedger(int ledgerId) async {
+    // 获取账本信息
+    final ledger = await (db.select(db.ledgers)
+          ..where((l) => l.id.equals(ledgerId)))
+        .getSingle();
+
+    // 通过币种过滤账户
+    return await (db.select(db.accounts)
+          ..where((a) => a.currency.equals(ledger.currency)))
+        .get();
+  }
+
+  @override
+  Future<List<Account>> getAccountsByCurrency(String currency) async {
+    return await (db.select(db.accounts)
+          ..where((a) => a.currency.equals(currency)))
+        .get();
+  }
+
+  @override
+  Future<Map<String, List<Account>>> getAccountsGroupedByCurrency() async {
+    final allAccounts = await getAllAccounts();
+    final Map<String, List<Account>> grouped = {};
+
+    for (final account in allAccounts) {
+      grouped.putIfAbsent(account.currency, () => []).add(account);
+    }
+
+    return grouped;
+  }
+
+  @override
+  Future<int> createAccount({
+    required int ledgerId,
+    required String name,
+    String type = 'cash',
+    String currency = 'CNY',
+    double initialBalance = 0.0,
+    double? creditLimit,
+    int? billingDay,
+    int? paymentDueDay,
+    String? bankName,
+    String? cardLastFour,
+    String? note,
+    String? syncId,
+  }) async {
+    // 撞同名抛 DuplicateNameException(name 全局唯一)。静默路径(import /
+    // app-link 等)请改用 [upsertAccount]。
+    final existingByName =
+        await (db.select(db.accounts)..where((a) => a.name.equals(name))).get();
+    if (existingByName.isNotEmpty) {
+      throw DuplicateNameException(
+        entityType: 'account',
+        name: name,
+        existingId: existingByName.first.id,
+      );
+    }
+    try {
+      // 计算同类型最大 sortOrder + 1
+      final maxSortOrderResult = await db.customSelect(
+        'SELECT COALESCE(MAX(sort_order), -1) AS max_order FROM accounts WHERE type = ?1',
+        variables: [d.Variable.withString(type)],
+        readsFrom: {db.accounts},
+      ).getSingle();
+      final nextSortOrder = (maxSortOrderResult.data['max_order'] as int) + 1;
+
+      final companion = AccountsCompanion.insert(
+        ledgerId: ledgerId,
+        name: name,
+        type: d.Value(type),
+        currency: d.Value(currency),
+        initialBalance: d.Value(initialBalance),
+        createdAt: d.Value(DateTime.now()),
+        sortOrder: d.Value(nextSortOrder),
+        creditLimit: d.Value(creditLimit),
+        billingDay: d.Value(billingDay),
+        paymentDueDay: d.Value(paymentDueDay),
+        bankName: d.Value(bankName),
+        cardLastFour: d.Value(cardLastFour),
+        note: d.Value(note),
+        syncId: d.Value(syncId ?? _uuid.v4()),
+      );
+
+      final id = await db.into(db.accounts).insert(companion);
+      // 单条 INFO 日志(import 批量场景下 3 条/账户 会把 logger 队列冲爆,降级
+      // 到 debug;只在出错时 error)
+      logger.debug('AccountCreate', '账户创建: id=$id name=$name type=$type');
+      return id;
+    } catch (e, stack) {
+      logger.error('AccountCreate', '创建账户失败 name=$name', e, stack);
+      rethrow;
+    }
+  }
+
+  @override
+  Future<int> upsertAccount({
+    required String name,
+    int ledgerId = 0,
+    String type = 'cash',
+    String currency = 'CNY',
+    double initialBalance = 0.0,
+  }) async {
+    final existing = await (db.select(db.accounts)
+          ..where((a) => a.name.equals(name)))
+        .get();
+    if (existing.isNotEmpty) return existing.first.id;
+    // 复用 createAccount(此时 name 不冲突,不会抛)
+    return createAccount(
+      ledgerId: ledgerId,
+      name: name,
+      type: type,
+      currency: currency,
+      initialBalance: initialBalance,
+    );
+  }
+
+  @override
+  Future<void> updateAccount(
+    int id, {
+    String? name,
+    String? type,
+    String? currency,
+    double? initialBalance,
+    double? creditLimit,
+    int? billingDay,
+    int? paymentDueDay,
+    bool clearCreditCardFields = false,
+    String? bankName,
+    String? cardLastFour,
+    String? note,
+    bool clearMetadataFields = false,
+    bool? hidden,
+  }) async {
+    await (db.update(db.accounts)..where((a) => a.id.equals(id))).write(
+      AccountsCompanion(
+        name: name != null ? d.Value(name) : const d.Value.absent(),
+        type: type != null ? d.Value(type) : const d.Value.absent(),
+        currency: currency != null ? d.Value(currency) : const d.Value.absent(),
+        initialBalance: initialBalance != null ? d.Value(initialBalance) : const d.Value.absent(),
+        creditLimit: clearCreditCardFields ? d.Value(creditLimit) : (creditLimit != null ? d.Value(creditLimit) : const d.Value.absent()),
+        billingDay: clearCreditCardFields ? d.Value(billingDay) : (billingDay != null ? d.Value(billingDay) : const d.Value.absent()),
+        paymentDueDay: clearCreditCardFields ? d.Value(paymentDueDay) : (paymentDueDay != null ? d.Value(paymentDueDay) : const d.Value.absent()),
+        bankName: clearMetadataFields ? const d.Value(null) : (bankName != null ? d.Value(bankName) : const d.Value.absent()),
+        cardLastFour: clearMetadataFields ? const d.Value(null) : (cardLastFour != null ? d.Value(cardLastFour) : const d.Value.absent()),
+        note: clearMetadataFields ? const d.Value(null) : (note != null ? d.Value(note) : const d.Value.absent()),
+        hidden: hidden == null ? const d.Value.absent() : d.Value(hidden),
+      ),
+    );
+  }
+
+  @override
+  Future<void> setAccountHidden(int id, bool hidden) =>
+      updateAccount(id, hidden: hidden);
+
+  @override
+  Future<List<Account>> getCreditCardAccounts() async {
+    return await (db.select(db.accounts)
+          ..where((a) => a.type.equals('credit_card'))
+          ..orderBy([(a) => d.OrderingTerm(expression: a.sortOrder)]))
+        .get();
+  }
+
+  @override
+  Future<double> getCreditCardUsedAmount(int accountId) async {
+    // 已用额度 = -balance（余额为负表示欠款）
+    final balance = await getAccountBalance(accountId);
+    return balance < 0 ? -balance : 0.0;
+  }
+
+  @override
+  Future<void> deleteAccount(int id) async {
+    await (db.delete(db.accounts)..where((a) => a.id.equals(id))).go();
+  }
+
+  /// 「以成员身份加入的共享账本」ledger id 集合 —— **个人资产统计一律排除
+  /// 这些账本的交易**。加入他人共享账本时,Owner 的历史流水会同步到本机并
+  /// 挂在本地账户行上,若计入会把别人账本的收支算进自己的净资产,且与
+  /// Web/服务端口径(成员侧不计共享账本)永久不一致。
+  /// 注意:**自己 Own 的共享账本不排除** —— 那是自己的账本分享给别人,
+  /// 服务端也记在 Owner 名下。SQL 版条件见 _kExcludeJoinedSharedLedgerSql。
+  Future<Set<int>> _sharedLedgerIds() async {
+    final rows = await (db.selectOnly(db.ledgers)
+          ..addColumns([db.ledgers.id])
+          ..where(db.ledgers.isShared.equals(true) &
+              db.ledgers.myRole.equals('owner').not()))
+        .get();
+    return rows.map((r) => r.read(db.ledgers.id)!).toSet();
+  }
+
+  /// customSelect 用的排除条件(语义同 [_sharedLedgerIds])
+  static const String _kExcludeJoinedSharedLedgerSql =
+      "ledger_id NOT IN (SELECT id FROM ledgers WHERE is_shared = 1 AND my_role != 'owner')";
+
+  @override
+  Future<double> getAccountBalance(int accountId) async {
+    // 获取账户初始资金
+    final account = await (db.select(db.accounts)
+          ..where((a) => a.id.equals(accountId)))
+        .getSingleOrNull();
+
+    if (account == null) return 0.0;
+
+    // 估值账户直接返回 initialBalance 作为当前估值
+    if (isValuationOnlyType(account.type)) {
+      return account.initialBalance;
+    }
+
+    double balance = account.initialBalance;
+    final sharedIds = await _sharedLedgerIds();
+
+    // 收入和支出(排除共享账本)
+    final normalTxs = await (db.select(db.transactions)
+          ..where((t) =>
+              t.accountId.equals(accountId) & t.ledgerId.isNotIn(sharedIds)))
+        .get();
+
+    for (final t in normalTxs) {
+      if (t.type == 'income') {
+        balance += t.amount;
+      } else if (t.type == 'expense') {
+        balance -= t.amount;
+      } else if (t.type == 'transfer') {
+        // 作为转出账户
+        balance -= t.amount;
+      }
+    }
+
+    // 作为转入账户的转账(排除共享账本)
+    final transfersIn = await (db.select(db.transactions)
+          ..where((t) =>
+              t.toAccountId.equals(accountId) &
+              t.type.equals('transfer') &
+              t.ledgerId.isNotIn(sharedIds)))
+        .get();
+
+    for (final t in transfersIn) {
+      balance += t.amount;
+    }
+
+    return balance;
+  }
+
+  @override
+  Future<double> getAccountGlobalBalance(int accountId) async {
+    final account = await (db.select(db.accounts)
+          ..where((a) => a.id.equals(accountId)))
+        .getSingle();
+
+    // 估值账户直接返回 initialBalance
+    if (isValuationOnlyType(account.type)) {
+      return account.initialBalance;
+    }
+
+    // 获取所有交易(排除共享账本)
+    final sharedIds = await _sharedLedgerIds();
+    final transactions = await (db.select(db.transactions)
+          ..where((t) =>
+              (t.accountId.equals(accountId) | t.toAccountId.equals(accountId)) &
+              t.ledgerId.isNotIn(sharedIds)))
+        .get();
+
+    double balance = account.initialBalance;
+
+    for (final tx in transactions) {
+      if (tx.accountId == accountId) {
+        // 作为主账户
+        if (tx.type == 'income') {
+          balance += tx.amount;
+        } else if (tx.type == 'expense') {
+          balance -= tx.amount;
+        } else if (tx.type == 'transfer') {
+          balance -= tx.amount;
+        }
+      } else if (tx.toAccountId == accountId) {
+        // 作为转入账户（转账）
+        balance += tx.amount;
+      }
+    }
+
+    return balance;
+  }
+
+  @override
+  Future<double> getAccountBalanceInLedger(int accountId, int ledgerId) async {
+    final transactions = await (db.select(db.transactions)
+          ..where((t) =>
+              (t.accountId.equals(accountId) | t.toAccountId.equals(accountId)) &
+              t.ledgerId.equals(ledgerId)))
+        .get();
+
+    double balance = 0.0;
+
+    for (final tx in transactions) {
+      if (tx.accountId == accountId) {
+        // 作为主账户
+        if (tx.type == 'income') {
+          balance += tx.amount;
+        } else if (tx.type == 'expense') {
+          balance -= tx.amount;
+        } else if (tx.type == 'transfer') {
+          balance -= tx.amount;
+        }
+      } else if (tx.toAccountId == accountId) {
+        // 作为转入账户（转账）
+        balance += tx.amount;
+      }
+    }
+
+    return balance;
+  }
+
+  @override
+  Future<Map<int, double>> getAllAccountBalances(int ledgerId) async {
+    final accounts = await (db.select(db.accounts)
+          ..where((a) => a.ledgerId.equals(ledgerId)))
+        .get();
+
+    final Map<int, double> balances = {};
+    for (final account in accounts) {
+      balances[account.id] = await getAccountBalance(account.id);
+    }
+
+    return balances;
+  }
+
+  @override
+  Future<int> getTransactionCountByAccount(int accountId) async {
+    // 统计作为主账户的交易数
+    final mainCount = await db.customSelect(
+      'SELECT COUNT(*) AS count FROM transactions WHERE account_id = ?1',
+      variables: [d.Variable.withInt(accountId)],
+      readsFrom: {db.transactions},
+    ).getSingle();
+
+    // 统计作为转入账户的交易数
+    final toCount = await db.customSelect(
+      'SELECT COUNT(*) AS count FROM transactions WHERE to_account_id = ?1',
+      variables: [d.Variable.withInt(accountId)],
+      readsFrom: {db.transactions},
+    ).getSingle();
+
+    int parseCount(dynamic v) {
+      if (v is int) return v;
+      if (v is BigInt) return v.toInt();
+      if (v is num) return v.toInt();
+      return 0;
+    }
+
+    return parseCount(mainCount.data['count']) + parseCount(toCount.data['count']);
+  }
+
+  @override
+  Future<double> getAccountExpense(int accountId) async =>
+      (await getAccountPeriodTotals(accountId)).expense;
+
+  @override
+  Future<double> getAccountIncome(int accountId) async =>
+      (await getAccountPeriodTotals(accountId)).income;
+
+  @override
+  Future<({double balance, double expense, double income})> getAccountStats(
+      int accountId) async {
+    final balance = await getAccountBalance(accountId);
+    final totals = await getAccountPeriodTotals(accountId);
+    return (balance: balance, expense: totals.expense, income: totals.income);
+  }
+
+  @override
+  Future<Map<int, ({double balance, double expense, double income})>> getAllAccountStats() async {
+    final accounts = await db.select(db.accounts).get();
+
+    final Map<int, ({double balance, double expense, double income})> stats = {};
+    for (final account in accounts) {
+      stats[account.id] = await getAccountStats(account.id);
+    }
+
+    return stats;
+  }
+
+  @override
+  /// ⚠️ 多币种口径未处理:本方法跨所有账本/账户按 type 裸加 amount。当前
+  /// 无 UI 消费(allAccountsTotalStatsProvider 是死代码),故不影响任何界面。
+  /// 若将来接「全局总收支」卡片:这是跨账本汇总,正确口径是按各账户币种
+  /// rate 折算到用户主币种(同净值卡 convertedNetWorth),**不是** nativeAmount
+  /// (各账本本位币可能不同,nativeAmount 相加无意义)。届时须重写,勿直接
+  /// 套账本维度的 nativeAmount 折算。
+  Future<({double totalBalance, double totalExpense, double totalIncome})> getAllAccountsTotalStats() async {
+    final accounts = await db.select(db.accounts).get();
+
+    // 总余额 = 所有账户余额之和（转账不影响总余额）
+    double totalBalance = 0.0;
+    for (final account in accounts) {
+      final balance = await getAccountBalance(account.id);
+      totalBalance += balance;
+    }
+
+    // 总收入/支出：直接从交易表查询，排除转账类型
+    final accountIds = accounts.map((a) => a.id).toSet();
+
+    // 收入/支出排除不计入收支的交易(余额不受影响,见上方 totalBalance)
+    final sharedIds = await _sharedLedgerIds();
+    final allTxs = await (db.select(db.transactions)
+          ..where((t) =>
+              t.accountId.isNotNull() &
+              t.ledgerId.isNotIn(sharedIds) &
+              t.excludeFromStats.equals(false)))
+        .get();
+
+    double totalIncome = 0.0;
+    double totalExpense = 0.0;
+
+    for (final t in allTxs) {
+      // 只统计属于已有账户的交易
+      if (t.accountId != null && accountIds.contains(t.accountId)) {
+        if (t.type == 'income') {
+          totalIncome += t.amount;
+        } else if (t.type == 'expense') {
+          totalExpense += t.amount;
+        }
+        // 转账类型不计入总收入/支出
+      }
+    }
+
+    return (totalBalance: totalBalance, totalExpense: totalExpense, totalIncome: totalIncome);
+  }
+
+  @override
+  Future<Map<int, int>> getAccountUsageInLedgers(int accountId) async {
+    final result = await db.customSelect(
+      '''
+      SELECT ledger_id, COUNT(*) as count
+      FROM transactions
+      WHERE account_id = ? OR to_account_id = ?
+      GROUP BY ledger_id
+      ''',
+      variables: [d.Variable.withInt(accountId), d.Variable.withInt(accountId)],
+      readsFrom: {db.transactions},
+    ).get();
+
+    final Map<int, int> usage = {};
+    for (final row in result) {
+      final ledgerId = row.data['ledger_id'] as int;
+      final count = row.data['count'];
+
+      int countInt = 0;
+      if (count is int) {
+        countInt = count;
+      } else if (count is BigInt) {
+        countInt = count.toInt();
+      } else if (count is num) {
+        countInt = count.toInt();
+      }
+
+      usage[ledgerId] = countInt;
+    }
+
+    return usage;
+  }
+
+  @override
+  Future<int> migrateAccount({
+    required int fromAccountId,
+    required int toAccountId,
+  }) async {
+    final beforeCount = await getTransactionCountByAccount(fromAccountId);
+
+    // 迁移作为主账户的交易
+    await (db.update(db.transactions)
+          ..where((t) => t.accountId.equals(fromAccountId)))
+        .write(TransactionsCompanion(accountId: d.Value(toAccountId)));
+
+    // 迁移作为转入账户的交易
+    await (db.update(db.transactions)
+          ..where((t) => t.toAccountId.equals(fromAccountId)))
+        .write(TransactionsCompanion(toAccountId: d.Value(toAccountId)));
+
+    return beforeCount;
+  }
+
+  @override
+  Future<bool> hasTransactions(int accountId) async {
+    final count = await db.customSelect(
+      'SELECT COUNT(*) as count FROM transactions WHERE account_id = ? OR to_account_id = ?',
+      variables: [d.Variable.withInt(accountId), d.Variable.withInt(accountId)],
+      readsFrom: {db.transactions},
+    ).getSingle();
+
+    final c = count.data['count'];
+    if (c is int) return c > 0;
+    if (c is BigInt) return c > BigInt.zero;
+    if (c is num) return c > 0;
+    return false;
+  }
+
+  @override
+  Stream<Account?> watchAccount(int accountId) {
+    return (db.select(db.accounts)..where((a) => a.id.equals(accountId)))
+        .watchSingleOrNull();
+  }
+
+  @override
+  Stream<List<Transaction>> watchAccountTransactions(int accountId) {
+    return (db.select(db.transactions)
+          ..where((t) => t.accountId.equals(accountId) | t.toAccountId.equals(accountId))
+          ..orderBy([
+            (t) => d.OrderingTerm(
+                expression: t.happenedAt, mode: d.OrderingMode.desc)
+          ]))
+        .watch();
+  }
+
+  @override
+  Future<void> batchInsertAccounts(List<AccountsCompanion> accounts) async {
+    await db.batch((batch) {
+      batch.insertAll(db.accounts, accounts);
+    });
+  }
+
+  @override
+  Future<List<Account>> getAccountsByIds(List<int> accountIds) async {
+    if (accountIds.isEmpty) return [];
+    return await (db.select(db.accounts)
+          ..where((a) => a.id.isIn(accountIds)))
+        .get();
+  }
+
+  @override
+  Future<void> updateAccountSortOrders(
+      List<({int id, int sortOrder})> updates) async {
+    await db.transaction(() async {
+      for (final update in updates) {
+        await (db.update(db.accounts)..where((a) => a.id.equals(update.id)))
+            .write(AccountsCompanion(sortOrder: d.Value(update.sortOrder)));
+      }
+    });
+  }
+
+  @override
+  Future<List<Transaction>> getAccountTransactions(int accountId,
+      {int limit = 50,
+      int offset = 0,
+      String? flow,
+      DateTime? startDate,
+      DateTime? endExclusive,
+      String query = '',
+      bool ascending = false,
+      bool orderByAmount = false}) async {
+    final where = switch (flow) {
+      'expense' => "t.account_id = ?1 AND t.type IN ('expense', 'transfer')",
+      'income' =>
+        "(t.type = 'income' AND t.account_id = ?1) OR (t.type = 'transfer' AND t.to_account_id = ?1)",
+      _ => 't.account_id = ?1 OR t.to_account_id = ?1',
+    };
+    final order = orderByAmount ? 't.amount' : 't.happened_at';
+    final direction = ascending ? 'ASC' : 'DESC';
+    final results = await db.customSelect(
+      """
+      SELECT t.* FROM transactions t
+      LEFT JOIN categories c ON c.id = t.category_id
+      LEFT JOIN ledgers l ON l.id = t.ledger_id
+      WHERE ($where) AND t.$_kExcludeJoinedSharedLedgerSql
+        AND (?2 IS NULL OR t.happened_at >= ?2)
+        AND (?3 IS NULL OR t.happened_at < ?3)
+        AND (?4 = '' OR instr(lower(COALESCE(t.note, '')), lower(?4)) > 0
+          OR instr(lower(COALESCE(c.name, '')), lower(?4)) > 0
+          OR instr(lower(COALESCE(l.name, '')), lower(?4)) > 0)
+      ORDER BY $order $direction, t.id $direction LIMIT ?5 OFFSET ?6
+      """,
+      variables: [
+        d.Variable.withInt(accountId),
+        d.Variable<DateTime>(startDate),
+        d.Variable<DateTime>(endExclusive),
+        d.Variable.withString(query),
+        d.Variable.withInt(limit),
+        d.Variable.withInt(offset)
+      ],
+      readsFrom: {db.transactions, db.categories, db.ledgers},
+    ).get();
+    return results.map((row) => db.transactions.map(row.data)).toList();
+  }
+
+  @override
+  Future<({int count, double income, double expense, DateTime? firstDate})>
+      getAccountPeriodTotals(int accountId,
+          {DateTime? startDate, DateTime? endExclusive}) async {
+    final row = await db.customSelect("""
+      SELECT COUNT(*) AS entries, MIN(happened_at) AS first_at,
+        COALESCE(SUM(CASE WHEN exclude_from_stats = 0 AND account_id = ?1 AND
+          type = 'income' THEN amount ELSE 0 END), 0) AS income,
+        COALESCE(SUM(CASE WHEN exclude_from_stats = 0 AND account_id = ?1 AND
+          type = 'expense' THEN amount ELSE 0 END), 0) AS expense
+      FROM transactions WHERE (account_id = ?1 OR to_account_id = ?1)
+        AND $_kExcludeJoinedSharedLedgerSql
+        AND (?2 IS NULL OR happened_at >= ?2)
+        AND (?3 IS NULL OR happened_at < ?3)
+    """, variables: [
+      d.Variable.withInt(accountId),
+      d.Variable<DateTime>(startDate),
+      d.Variable<DateTime>(endExclusive)
+    ], readsFrom: {
+      db.transactions,
+      db.ledgers
+    }).getSingle();
+    final first = row.data['first_at'] as int?;
+    return (
+      count: (row.data['entries'] as num).toInt(),
+      income: (row.data['income'] as num).toDouble(),
+      expense: (row.data['expense'] as num).toDouble(),
+      firstDate: first == null
+          ? null
+          : DateTime.fromMillisecondsSinceEpoch(first * 1000)
+    );
+  }
+
+  @override
+  Future<List<({DateTime date, double balance})>> getAccountDailyBalances(
+    int accountId, {required DateTime startDate, required DateTime endDate}) async {
+    final account = await getAccount(accountId);
+    if (account == null) return [];
+
+    // 估值账户：每天返回固定估值
+    if (isValuationOnlyType(account.type)) {
+      final result = <({DateTime date, double balance})>[];
+      var currentDate = DateTime(startDate.year, startDate.month, startDate.day);
+      final end = DateTime(endDate.year, endDate.month, endDate.day);
+      while (!currentDate.isAfter(end)) {
+        result.add((date: currentDate, balance: account.initialBalance));
+        currentDate = currentDate.add(const Duration(days: 1));
+      }
+      return result;
+    }
+
+    // 获取 endDate **当天结束**之前的所有交易(按日期升序,排除共享账本)。
+    // endDate 语义是「含当天」:调用方(trendTodayAnchor)传当天 0 点,若用
+    // <= endDate 会把当天发生的交易全部截掉 —— 趋势终点永远停在"昨晚为止",
+    // 今天记的账不进趋势线。
+    final endExclusive = DateTime(endDate.year, endDate.month, endDate.day)
+        .add(const Duration(days: 1));
+    final sharedIds = await _sharedLedgerIds();
+    final allTxs = await (db.select(db.transactions)
+          ..where((t) => t.accountId.equals(accountId) | t.toAccountId.equals(accountId))
+          ..where((t) => t.happenedAt.isSmallerThanValue(endExclusive))
+          ..where((t) => t.ledgerId.isNotIn(sharedIds))
+          ..orderBy([(t) => d.OrderingTerm(expression: t.happenedAt)]))
+        .get();
+
+    // 计算 startDate 之前的余额
+    double runningBalance = account.initialBalance;
+    int txIndex = 0;
+
+    // 先累加 startDate 之前的交易
+    while (txIndex < allTxs.length && allTxs[txIndex].happenedAt.isBefore(startDate)) {
+      final tx = allTxs[txIndex];
+      if (tx.accountId == accountId) {
+        if (tx.type == 'income') {
+          runningBalance += tx.amount;
+        } else if (tx.type == 'expense') {
+          runningBalance -= tx.amount;
+        } else if (tx.type == 'transfer') {
+          runningBalance -= tx.amount;
+        }
+      }
+      if (tx.toAccountId == accountId && tx.type == 'transfer') {
+        runningBalance += tx.amount;
+      }
+      txIndex++;
+    }
+
+    // 按天填充
+    final result = <({DateTime date, double balance})>[];
+    var currentDate = DateTime(startDate.year, startDate.month, startDate.day);
+    final end = DateTime(endDate.year, endDate.month, endDate.day);
+
+    while (!currentDate.isAfter(end)) {
+      final nextDate = currentDate.add(const Duration(days: 1));
+
+      // 累加当天的交易
+      while (txIndex < allTxs.length && allTxs[txIndex].happenedAt.isBefore(nextDate)) {
+        final tx = allTxs[txIndex];
+        if (tx.accountId == accountId) {
+          if (tx.type == 'income') {
+            runningBalance += tx.amount;
+          } else if (tx.type == 'expense') {
+            runningBalance -= tx.amount;
+          } else if (tx.type == 'transfer') {
+            runningBalance -= tx.amount;
+          }
+        }
+        if (tx.toAccountId == accountId && tx.type == 'transfer') {
+          runningBalance += tx.amount;
+        }
+        txIndex++;
+      }
+
+      result.add((date: currentDate, balance: runningBalance));
+      currentDate = nextDate;
+    }
+
+    return result;
+  }
+
+  @override
+  Future<List<({int? id, String name, String? icon, double total})>>
+      getAccountCategoryStats(int accountId,
+          {required String type,
+          DateTime? startDate,
+          DateTime? endExclusive}) async {
+    final results = await db.customSelect(
+      '''
+      SELECT COALESCE(p.id, c.id) AS id,
+             COALESCE(p.name, c.name) AS name,
+             CASE WHEN p.id IS NULL THEN c.icon ELSE p.icon END AS icon,
+             SUM(t.amount) AS total
+      FROM transactions t
+      LEFT JOIN categories c ON t.category_id = c.id
+      LEFT JOIN categories p ON c.level = 2 AND c.parent_id = p.id
+        AND c.kind = p.kind
+      WHERE t.account_id = ?1 AND t.type = ?2
+        AND t.exclude_from_stats = 0
+        AND t.$_kExcludeJoinedSharedLedgerSql
+        AND (?3 IS NULL OR t.happened_at >= ?3)
+        AND (?4 IS NULL OR t.happened_at < ?4)
+      GROUP BY COALESCE(p.id, c.id)
+      ORDER BY total DESC
+      ''',
+      variables: [
+        d.Variable.withInt(accountId),
+        d.Variable.withString(type),
+        d.Variable<DateTime>(startDate),
+        d.Variable<DateTime>(endExclusive),
+      ],
+      readsFrom: {db.transactions, db.categories, db.ledgers},
+    ).get();
+
+    return results.map((row) {
+      return (
+        id: row.data['id'] as int?,
+        name: (row.data['name'] as String?) ??
+            resolveAppLocalizations(null).commonUncategorized,
+        icon: row.data['icon'] as String?,
+        total: (row.data['total'] as num).toDouble(),
+      );
+    }).toList();
+  }
+
+  @override
+  Future<({double totalAssets, double totalLiabilities, double netWorth})> getNetWorthBreakdown() async {
+    final accounts = await getAllAccounts();
+    double totalAssets = 0.0;
+    double totalLiabilities = 0.0;
+
+    for (final account in accounts) {
+      final balance = await getAccountBalance(account.id);
+      if (isAssetBalance(account.type, balance)) {
+        totalAssets += balance;
+      } else {
+        totalLiabilities += balance;
+      }
+    }
+
+    return (
+      totalAssets: totalAssets,
+      totalLiabilities: totalLiabilities,
+      netWorth: totalAssets + totalLiabilities,
+    );
+  }
+
+  @override
+  Future<Map<String, ({double totalAssets, double totalLiabilities, double netWorth})>> getNetWorthBreakdownByCurrency() async {
+    final accounts = await getAllAccounts();
+    final Map<String, ({double totalAssets, double totalLiabilities, double netWorth})> result = {};
+
+    for (final account in accounts) {
+      final balance = await getAccountBalance(account.id);
+      final currency = account.currency.toUpperCase();
+      final prev = result[currency] ?? (totalAssets: 0.0, totalLiabilities: 0.0, netWorth: 0.0);
+
+      if (isAssetBalance(account.type, balance)) {
+        result[currency] = (
+          totalAssets: prev.totalAssets + balance,
+          totalLiabilities: prev.totalLiabilities,
+          netWorth: prev.netWorth + balance,
+        );
+      } else {
+        result[currency] = (
+          totalAssets: prev.totalAssets,
+          totalLiabilities: prev.totalLiabilities + balance,
+          netWorth: prev.netWorth + balance,
+        );
+      }
+    }
+
+    return result;
+  }
+
+  @override
+  Future<List<({DateTime date, double balance})>> getNetWorthDailyBalances({
+    required DateTime startDate,
+    required DateTime endDate,
+  }) async {
+    final accounts = await getAllAccounts();
+    if (accounts.isEmpty) return [];
+
+    // 获取每个账户的每日余额
+    final allBalances = <int, List<({DateTime date, double balance})>>{};
+    for (final account in accounts) {
+      allBalances[account.id] = await getAccountDailyBalances(
+        account.id,
+        startDate: startDate,
+        endDate: endDate,
+      );
+    }
+
+    // 按日聚合
+    final result = <({DateTime date, double balance})>[];
+    var currentDate = DateTime(startDate.year, startDate.month, startDate.day);
+    final end = DateTime(endDate.year, endDate.month, endDate.day);
+    int dayIndex = 0;
+
+    while (!currentDate.isAfter(end)) {
+      double dayTotal = 0.0;
+      for (final account in accounts) {
+        final balances = allBalances[account.id]!;
+        if (dayIndex < balances.length) {
+          dayTotal += balances[dayIndex].balance;
+        }
+      }
+      result.add((date: currentDate, balance: dayTotal));
+      currentDate = currentDate.add(const Duration(days: 1));
+      dayIndex++;
+    }
+
+    return result;
+  }
+
+  @override
+  Future<List<({DateTime date, double assets, double liabilities, double net})>>
+      getNetWorthTrendSeries({
+    required DateTime startDate,
+    required DateTime endDate,
+    required Map<String, double> ratesToBase,
+  }) async {
+    final accounts = await getAllAccounts();
+    if (accounts.isEmpty) return [];
+
+    final allBalances = <int, List<({DateTime date, double balance})>>{};
+    for (final account in accounts) {
+      allBalances[account.id] =
+          await getAccountDailyBalances(account.id, startDate: startDate, endDate: endDate);
+    }
+
+    final result = <({DateTime date, double assets, double liabilities, double net})>[];
+    var currentDate = DateTime(startDate.year, startDate.month, startDate.day);
+    final end = DateTime(endDate.year, endDate.month, endDate.day);
+    int dayIndex = 0;
+    while (!currentDate.isAfter(end)) {
+      double assets = 0.0, liabilities = 0.0;
+      for (final account in accounts) {
+        final balances = allBalances[account.id]!;
+        if (dayIndex < balances.length) {
+          // 折算到主币种:缺汇率的币种整条剔除(与净资产卡同口径,绝不按 1.0 裸加)。
+          final rate = ratesToBase[account.currency.toUpperCase()];
+          if (rate == null) continue;
+          final bal = balances[dayIndex].balance * rate;
+          if (isAssetBalance(account.type, bal)) {
+            assets += bal;
+          } else {
+            liabilities += bal;
+          }
+        }
+      }
+      result.add((date: currentDate, assets: assets, liabilities: liabilities, net: assets + liabilities));
+      currentDate = currentDate.add(const Duration(days: 1));
+      dayIndex++;
+    }
+    return result;
+  }
+
+  @override
+  Future<List<({String type, double totalBalance})>> getAssetCompositionByType() async {
+    final accounts = await getAllAccounts();
+    final Map<String, double> typeBalances = {};
+
+    for (final account in accounts) {
+      final balance = await getAccountBalance(account.id);
+      final type = positiveAssetCompositionType(account.type, balance) ??
+          (isAssetType(account.type) && balance < 0 ? '_negative_assets_' : null);
+      if (type == null) continue;
+      typeBalances.update(type, (v) => v + balance, ifAbsent: () => balance);
+    }
+
+    return typeBalances.entries
+        .map((e) => (type: e.key, totalBalance: e.value))
+        .toList();
+  }
+
+  @override
+  Future<List<({String type, String currency, double totalBalance})>>
+      getAssetCompositionByTypeAndCurrency() async {
+    final accounts = await getAllAccounts();
+    // (type, currency 大写) -> 余额累加
+    final Map<({String type, String currency}), double> balances = {};
+
+    for (final account in accounts) {
+      final balance = await getAccountBalance(account.id);
+      final type = positiveAssetCompositionType(account.type, balance) ??
+          (isAssetType(account.type) && balance < 0 ? '_negative_assets_' : null);
+      if (type == null) continue;
+      final key = (type: type, currency: account.currency.toUpperCase());
+      balances.update(key, (v) => v + balance, ifAbsent: () => balance);
+    }
+
+    return balances.entries
+        .map((e) => (
+              type: e.key.type,
+              currency: e.key.currency,
+              totalBalance: e.value,
+            ))
+        .toList();
+  }
+
+  @override
+  Future<void> updateAccountValuation(int accountId, double newValue) async {
+    await (db.update(db.accounts)..where((a) => a.id.equals(accountId))).write(
+      AccountsCompanion(
+        initialBalance: d.Value(newValue),
+        updatedAt: d.Value(DateTime.now()),
+      ),
+    );
+  }
+
+  @override
+  Future<SharedLedgerAccount?> getSharedAccountBySyncId(String syncId) {
+    return (db.select(db.sharedLedgerAccounts)
+          ..where((t) => t.syncId.equals(syncId)))
+        .getSingleOrNull();
+  }
+
+  @override
+  Future<Set<String>> getUsedCurrencies() async {
+    final rows = await db
+        .customSelect('SELECT DISTINCT currency FROM accounts')
+        .get();
+    return rows
+        .map((r) => (r.read<String>('currency')).toUpperCase())
+        .toSet();
+  }
+
+  @override
+  Future<CreditCardStatement?> getCreditCardStatement(
+    int accountId, {
+    CreditBillingDayRule rule = CreditBillingDayRule.nextCycle,
+    DateTime? now,
+  }) async {
+    final account = await getAccount(accountId);
+    if (account == null ||
+        account.type != 'credit_card' ||
+        account.billingDay == null) {
+      return null;
+    }
+
+    final referenceNow = now ?? DateTime.now();
+    final cycle = resolveLatestCreditBillingCycle(
+      billingDay: account.billingDay!,
+      paymentDueDay: account.paymentDueDay,
+      rule: rule,
+      now: referenceNow,
+    );
+    final todayEndExclusive = DateTime(
+      referenceNow.year,
+      referenceNow.month,
+      referenceNow.day,
+    ).add(const Duration(days: 1));
+
+    final row = await db.customSelect(
+      '''
+      SELECT
+        COUNT(*) AS total_count,
+        COALESCE(SUM(CASE
+          WHEN happened_at < ?2 THEN
+            (CASE
+              WHEN account_id = ?1 AND type = 'income' THEN amount
+              WHEN account_id = ?1 AND type IN ('expense', 'transfer') THEN -amount
+              ELSE 0 END) +
+            (CASE
+              WHEN to_account_id = ?1 AND type = 'transfer' THEN amount
+              ELSE 0 END)
+          ELSE 0 END), 0) AS opening_delta,
+        COALESCE(SUM(CASE
+          WHEN happened_at >= ?2 AND happened_at < ?3 AND account_id = ?1 AND type = 'expense'
+          THEN amount ELSE 0 END), 0) AS normal_expense,
+        COALESCE(SUM(CASE
+          WHEN happened_at >= ?2 AND happened_at < ?3 AND account_id = ?1 AND type = 'transfer'
+            AND (to_account_id IS NULL OR to_account_id != ?1)
+          THEN amount ELSE 0 END), 0) AS cash_out_expense,
+        COALESCE(SUM(CASE
+          WHEN happened_at >= ?2 AND happened_at < ?3 AND account_id = ?1 AND type = 'income'
+          THEN amount ELSE 0 END), 0) AS cycle_refund,
+        COALESCE(SUM(CASE
+          WHEN happened_at >= ?2 AND happened_at < ?3 AND to_account_id = ?1 AND type = 'transfer'
+            AND (account_id IS NULL OR account_id != ?1)
+          THEN amount ELSE 0 END), 0) AS cycle_repayment,
+        COALESCE(SUM(CASE
+          WHEN happened_at >= ?3 AND happened_at < ?4 AND account_id = ?1 AND
+            (type = 'expense' OR (type = 'transfer' AND (to_account_id IS NULL OR to_account_id != ?1)))
+          THEN amount ELSE 0 END), 0) AS unbilled_expense
+      FROM transactions
+      WHERE (account_id = ?1 OR to_account_id = ?1)
+        AND NOT (type = 'transfer' AND account_id = ?1 AND to_account_id = ?1)
+        AND $_kExcludeJoinedSharedLedgerSql
+      ''',
+      variables: [
+        d.Variable.withInt(accountId),
+        d.Variable<DateTime>(cycle.start),
+        d.Variable<DateTime>(cycle.endExclusive),
+        d.Variable<DateTime>(todayEndExclusive),
+      ],
+      readsFrom: {db.transactions, db.ledgers},
+    ).getSingle();
+
+    final totalCount = (row.data['total_count'] as num).toInt();
+    if (totalCount == 0) return null;
+
+    return CreditCardStatement(
+      accountId: accountId,
+      cycle: cycle,
+      rule: rule,
+      openingBalance:
+          account.initialBalance + (row.data['opening_delta'] as num).toDouble(),
+      normalExpense: (row.data['normal_expense'] as num).toDouble(),
+      cashOutExpense: (row.data['cash_out_expense'] as num).toDouble(),
+      refund: (row.data['cycle_refund'] as num).toDouble(),
+      repayment: (row.data['cycle_repayment'] as num).toDouble(),
+      unbilledExpense: (row.data['unbilled_expense'] as num).toDouble(),
+      totalTransactionCount: totalCount,
+    );
+  }
+
+  @override
+  Future<Map<int, CreditCardStatement>> getAllCreditCardStatements({
+    Map<int, CreditBillingDayRule> rules = const {},
+    DateTime? now,
+  }) async {
+    final cards = await (db.select(db.accounts)
+          ..where((a) => a.type.equals('credit_card') & a.billingDay.isNotNull()))
+        .get();
+    if (cards.isEmpty) return const {};
+
+    final referenceNow = now ?? DateTime.now();
+    final cardIds = cards.map((c) => c.id).toList();
+    final cardIdSet = cardIds.toSet();
+    final sharedIds = await _sharedLedgerIds();
+
+    final query = db.selectOnly(db.transactions)
+      ..addColumns([
+        db.transactions.type,
+        db.transactions.amount,
+        db.transactions.accountId,
+        db.transactions.toAccountId,
+        db.transactions.happenedAt,
+      ])
+      ..where(
+        (db.transactions.accountId.isIn(cardIds) |
+            db.transactions.toAccountId.isIn(cardIds)) &
+            db.transactions.ledgerId.isNotIn(sharedIds),
+      );
+
+    final rows = await query.get();
+    final byCard = <int, List<CreditCardTxEntry>>{};
+    for (final r in rows) {
+      final entry = CreditCardTxEntry(
+        type: r.read(db.transactions.type)!,
+        amount: r.read(db.transactions.amount)!,
+        accountId: r.read(db.transactions.accountId),
+        toAccountId: r.read(db.transactions.toAccountId),
+        happenedAt: r.read(db.transactions.happenedAt)!,
+      );
+      if (entry.accountId != null && cardIdSet.contains(entry.accountId)) {
+        (byCard[entry.accountId!] ??= []).add(entry);
+      }
+      if (entry.toAccountId != null &&
+          entry.toAccountId != entry.accountId &&
+          cardIdSet.contains(entry.toAccountId)) {
+        (byCard[entry.toAccountId!] ??= []).add(entry);
+      }
+    }
+
+    final result = <int, CreditCardStatement>{};
+    for (final card in cards) {
+      final txs = byCard[card.id];
+      if (txs == null || txs.isEmpty) continue;
+      final statement = computeCreditCardStatementFromRows(
+        accountId: card.id,
+        initialBalance: card.initialBalance,
+        billingDay: card.billingDay!,
+        paymentDueDay: card.paymentDueDay,
+        rule: rules[card.id] ?? CreditBillingDayRule.nextCycle,
+        transactions: txs,
+        now: referenceNow,
+      );
+      if (statement != null) {
+        result[card.id] = statement;
+      }
+    }
+    return result;
+  }
+}
